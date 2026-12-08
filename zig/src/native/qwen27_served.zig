@@ -30,7 +30,6 @@ const mem_ctrl = @import("memory_controller.zig");
 const qwen27_mem = @import("qwen27_memory.zig");
 const room = helpers.room;
 const margin = helpers.margin;
-const drafterRefusal = helpers.drafterRefusal;
 const gibBytes = helpers.gibBytes;
 
 pub const Options = struct {
@@ -256,19 +255,9 @@ pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, o: Options, a: Allocato
     try pair_flags.refuseOptions(o.pair != null, o, false, why); // before the seam, the shard or the vision tower loads
     try @import("qwen27_prompt_floor.zig").environment(a, platform.environment.rawText("TF_PROMPT_ROWS"), why);
     const exlr8 = try q.exlr8_weights.Reader.probe(gpa, io, dir);
-    if (o.exlr8_variant != null and !exlr8) {
-        why.* = "--variant picks a Kindling AI EXLR8 manifest, and this checkpoint has none: serve without it";
-        return error.QwenExlr8Variant;
-    }
-    if (exlr8) {
-        if (o.myelin.on) {
-            why.* = "EXLR8: --myelin has no qualified EXLR8 projection slots";
-            return error.QwenExlr8Myelin;
-        }
-        if (@import("qwen27_mtp_flags.zig").releaseDeviceRefusal(o.mtp_drafts, false, try q.decode_round.pagesOn(), true)) |r| {
-            why.* = r.why;
-            return r.err;
-        }
+    if (@import("qwen27_mtp_flags.zig").exlr8Precheck(o.exlr8_variant, exlr8, o.myelin.on, o.mtp_drafts, try q.decode_round.pagesOn())) |r| {
+        why.* = r.why;
+        return r.err;
     }
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
@@ -281,18 +270,12 @@ pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, o: Options, a: Allocato
         try q.model.Model.loadShardDeferred(gpa, io, dir, reserve.loaded_rows, p.rank, 2, .mlp) // whole attention a rank: one seam a layer, 65 exchanges a token not 257
     else
         q.model.Model.loadDeferredOpts(gpa, io, dir, reserve.loaded_rows, .{ .rope_yarn = o.rope_yarn, .exlr8_variant = o.exlr8_variant }) catch |err| {
-            if (err == error.UnsupportedRopeScaling or err == error.RopeYarnFactor or err == error.RopeYarnConflict) {
-                why.* = try std.fmt.allocPrint(a, "--rope-yarn / rope_parameters ({s}): YaRN requires valid factor and original_max_position_embeddings matching max_position_embeddings", .{@errorName(err)});
-            }
+            if (err == error.UnsupportedRopeScaling or err == error.RopeYarnFactor or err == error.RopeYarnConflict) why.* = try std.fmt.allocPrint(a, @import("qwen27_mtp_flags.zig").rope_why, .{@errorName(err)});
             return err;
         };
     errdefer model.deinit();
     if (o.glp) |g| try steer_served.apply(gpa, model, dir, g, a, why);
-    // The drafter's config probe runs after the target loads: off a pair rank 1's refused-load teardown path.
-    if (o.drafter) |d| _ = q.dflash.admit.admit(gpa, io, dir, d) catch |err| {
-        why.* = try drafterRefusal(a, dir, d, err);
-        return err;
-    };
+    try helpers.drafterProbe(gpa, io, dir, o.drafter, a, why);
     if (@import("qwen27_mtp_flags.zig").releaseDeviceRefusal(o.mtp_drafts, model.device.tensorUnits(), try q.decode_round.pagesOn(), model.weights.exlr8)) |r| {
         why.* = r.why;
         return r.err;
